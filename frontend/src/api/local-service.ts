@@ -1,5 +1,5 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
+import { allRows, listRows, resetRows, saveRows, StorageWriteError } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
 
@@ -44,8 +44,19 @@ export function createEntry(key: string, values: Record<string, string>): Action
     pending: true,
     abnormal: false,
   }
-  saveRows(key, [...rows, entry])
-  return { ok: true, message: `${meta.entity}已登记` }
+  try {
+    saveRows(key, [...rows, entry])
+  } catch (error) {
+    if (error instanceof StorageWriteError) {
+      return {
+        ok: false,
+        code: 'storage_write_failed',
+        message: `登记失败：浏览器拒绝写入本机存储，${meta.entity}「${entry[meta.fields[0]] ?? id}」尚未保存，恢复写入后请重新登记。`,
+      }
+    }
+    throw error
+  }
+  return { ok: true, message: `${meta.entity}已登记`, row: entry }
 }
 
 export function runAction(key: string, id: number, action: string): ActionResult {
@@ -67,6 +78,7 @@ export function runAction(key: string, id: number, action: string): ActionResult
     }
   }
   const lastStatus = meta.statuses[meta.statuses.length - 1]
+  const previousStatus = rows[index].status
   const updated: EntryRow = {
     ...rows[index],
     status: target,
@@ -75,8 +87,21 @@ export function runAction(key: string, id: number, action: string): ActionResult
   }
   const next = [...rows]
   next[index] = updated
-  saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+  try {
+    saveRows(key, next)
+  } catch (error) {
+    if (error instanceof StorageWriteError) {
+      // 落盘失败时 local-store 不会提交缓存：列表、导出、重开都仍是上次已保存状态。
+      const failureLabel = action === '确认记录' ? '确认失败' : `${action}失败`
+      return {
+        ok: false,
+        code: 'storage_write_failed',
+        message: `${failureLabel}：浏览器拒绝写入本机存储，编号 ${id} 的${meta.entity}仍为「${previousStatus}」，本次结果未保存；列表、下载与重新打开均以已保存状态为准，存储恢复后请再次点击「${action}」。`,
+      }
+    }
+    throw error
+  }
+  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」`, row: updated }
 }
 
 export function resetModule(key: string): PageResult {

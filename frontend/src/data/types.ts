@@ -28,9 +28,20 @@ export type PageResult = {
   size: number
 }
 
+export type ActionErrorCode =
+  | 'storage_write_failed'
+  | 'invalid_transition'
+  | 'not_found'
+  | 'validation_failed'
+
 export type ActionResult = {
   ok: boolean
   message: string
+  code?: ActionErrorCode
+  /** 动作成功且已落盘后，返回最新的记录行，供界面做单行精确刷新。 */
+  row?: EntryRow
+  /** 写入被拒绝但操作已在接班页暂存（仅接班单流程使用）。 */
+  pending?: boolean
 }
 
 export type OverviewResult = {

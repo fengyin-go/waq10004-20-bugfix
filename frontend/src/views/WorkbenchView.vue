@@ -46,7 +46,13 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+        <tr
+          v-for="row in rows"
+          :key="String(row.id)"
+          v-memo="[row]"
+          :data-testid="`row-${row.id}`"
+          :data-status="String(row.status)"
+        >
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
@@ -60,6 +66,14 @@
             >
               {{ action }}
             </button>
+            <RouterLink
+              v-if="meta.key === 'insect'"
+              class="link handover-entry"
+              :to="`/handover?capture=${encodeURIComponent(String(row['登记编号'] ?? row.id))}`"
+              :data-testid="`handover-entry-${row.id}`"
+            >
+              盘点接班
+            </RouterLink>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -86,15 +100,15 @@
       </form>
     </div>
 
-    <footer class="page-foot">
+    <footer class="page-foot" data-testid="workbench-footer">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <FeedbackBar />
     </footer>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -103,13 +117,15 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/local-service'
+import { clearFeedback, setFeedback } from '@/api/feedback'
+import { refreshRowsFromStorage, storageKey } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
+import FeedbackBar from './components/FeedbackBar.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
-const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
@@ -136,59 +152,91 @@ function resetFilters() {
 }
 
 async function exportRows() {
-  errorMessage.value = ''
+  clearFeedback()
   try {
     await downloadEntries(meta.key, filters.value)
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '导出失败'
+    setFeedback(error instanceof Error ? error.message : '导出失败', 'error')
   }
 }
 
 function openCreate() {
   createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
-  errorMessage.value = ''
+  clearFeedback()
   showCreate.value = true
 }
 
 async function submitCreate() {
   creating.value = true
-  errorMessage.value = ''
+  clearFeedback()
   try {
     const result = await createEntry(meta.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
     await reload()
+    setFeedback(result.message || `${meta.entity}已登记`, 'success')
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '登记失败'
+    setFeedback(error instanceof Error ? error.message : '登记失败', 'error')
   } finally {
     creating.value = false
   }
 }
 
 async function runAction(action: string, row: EntryRow) {
-  errorMessage.value = ''
-  try {
-    const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
-    await reload()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  clearFeedback()
+  const result = await applyAction(meta.key, Number(row.id), action)
+  if (result.ok && result.row) {
+    // 单行精确替换：只有被操作的那一行失效 v-memo，3000 行表格不整体重建 DOM。
+    // 落盘已在服务层同步完成，界面随即与已提交状态一致。
+    const index = rows.value.findIndex((item) => Number(item.id) === Number(row.id))
+    if (index >= 0) {
+      rows.value[index] = result.row
+    }
+    setFeedback(result.message, 'success')
+    return
   }
+  // 写入失败：数据层保留上次已提交状态，这里再从存储核对一次，保证屏幕/导出/重开一致。
+  setFeedback(result.message || '操作失败', 'error')
+  await reload()
 }
 
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
-  errorMessage.value = ''
   try {
     const payload = await listEntries(meta.key, filters.value)
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
   } catch (error) {
-    if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
+    if (current === requestNumber) {
+      setFeedback(error instanceof Error ? error.message : '业务列表读取失败', 'error')
+    }
   }
 }
 
-onMounted(reload)
+function onExternalStorage(event: StorageEvent) {
+  if (event.key === storageKey()) {
+    refreshRowsFromStorage()
+    void reload()
+  }
+}
+
+onMounted(() => {
+  void reload()
+  window.addEventListener('storage', onExternalStorage)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('storage', onExternalStorage)
+})
 </script>
+
+<style scoped>
+.handover-entry {
+  margin-left: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: #7a4d00;
+}
+</style>
